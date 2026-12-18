@@ -1,0 +1,55 @@
+diff --git a/vllm_omni/diffusion/distributed/noisy_pipeline_parallel/noisy_pp_plan.py b/vllm_omni/diffusion/distributed/noisy_pipeline_parallel/noisy_pp_plan.py
+index b4f9fa92c..8b6c6aaec 100644
+--- a/vllm_omni/diffusion/distributed/noisy_pipeline_parallel/noisy_pp_plan.py
++++ b/vllm_omni/diffusion/distributed/noisy_pipeline_parallel/noisy_pp_plan.py
+@@ -91,6 +91,7 @@ class CellSchedule:
+     chunk_base: int = 0
+     #: Whether a one-chunk Same-Step request must publish chunk 0's clean sink for a persistent session.
+     same_step_session: bool = False
++    omit_terminal_clean: bool = False
+ 
+     @property
+     def same_step_has_sink(self) -> bool:
+@@ -110,6 +111,11 @@ class CellSchedule:
+             raise ValueError(f"kv_history_chunks must be non-negative, got {self.kv_history_chunks}")
+         if self.chunk_base < 0:
+             raise ValueError(f"chunk_base must be non-negative, got {self.chunk_base}")
++        if self.omit_terminal_clean and (
++            self.ordering is not Ordering.SELF_FORCING or self.step_replicas != 1
++            or self.layer_groups != 1 or self.chunk_base != 0 or self.same_step_session
++        ):
++            raise ValueError("Terminal clean omission requires a single-rank, closed, fresh Self-Forcing request")
+         d = self.num_denoise_steps
+         d_plus_1 = d + 1
+         if self.step_replicas not in (1, d, d_plus_1):
+@@ -296,7 +302,12 @@ def _s1_jobs(schedule: CellSchedule) -> list[tuple[int, int]]:
+     steps = schedule.num_denoise_steps if schedule.ordering is Ordering.SAME_STEP else schedule.num_schedule_steps
+     chunks = schedule.chunks
+     if schedule.ordering is Ordering.SELF_FORCING:
+-        return [(chunk, step) for chunk in range(chunks) for step in range(steps)]
++        jobs = [(chunk, step) for chunk in range(chunks) for step in range(steps)]
++        if schedule.omit_terminal_clean:
++            # Clean KV from the last chunk has no reader after an explicit close.
++            assert jobs[-1] == (chunks - 1, schedule.num_denoise_steps)
++            jobs.pop()
++        return jobs
+     if _is_diagonal(schedule.ordering):
+         world = schedule.layer_groups
+         return [
+diff --git a/vllm_omni/diffusion/models/causvid_wan/pipeline_causvid_wan.py b/vllm_omni/diffusion/models/causvid_wan/pipeline_causvid_wan.py
+index 0e90576d5..e66cf6cb0 100644
+--- a/vllm_omni/diffusion/models/causvid_wan/pipeline_causvid_wan.py
++++ b/vllm_omni/diffusion/models/causvid_wan/pipeline_causvid_wan.py
+@@ -510,6 +510,12 @@ class CausVidWanPipeline(nn.Module):
+             blocks_per_rank=local_blocks if local_blocks > 0 else None,
+             chunk_base=chunk_base,
+             same_step_session=same_step_session,
++            omit_terminal_clean=(
++                ordering is Ordering.SELF_FORCING and step_replicas == 1 and self.layer_groups == 1
++                and chunk_base == 0 and not same_step_session and kv_request_binding(req).close
++                and getattr(self.od_config, "streaming_output", False) is True
++                and get_emit_chunk() is not None
++            ),
+         )
+         # Logical prior (not local residency) drives plan sources + cross-rank handoffs.
+         prior = expected_prior_cells(schedule)
